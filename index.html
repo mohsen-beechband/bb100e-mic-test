@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>BB-100E mic test (stage 0)</title>
+<style>
+  :root { --pass:#1e9e46; --fail:#d62828; --warn:#e08a00; --rec:#1f6feb; --grey:#6b6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 16px/1.4 -apple-system, "Segoe UI", sans-serif; background:#f4f4f4; color:#222;
+         padding: env(safe-area-inset-top) 12px 40px; }
+  h1 { font-size: 19px; margin: 14px 0 4px; }
+  .sub { color:#666; font-size:13px; margin-bottom:10px; }
+  fieldset { border:1px solid #ccc; border-radius:10px; background:#fff; margin:10px 0; padding:8px 12px 12px; }
+  legend { font-weight:600; padding:0 4px; }
+  label { display:inline-flex; align-items:center; gap:6px; margin:4px 12px 4px 0; }
+  input[type=text], select { font-size:17px; padding:6px 8px; border:1px solid #bbb; border-radius:6px; width:5.5em; }
+  #big { width:100%; font-size:30px; font-weight:700; color:#fff; background:var(--rec); border:0; border-radius:14px;
+         padding:22px 0; margin:8px 0; }
+  #big.stop { background:var(--fail); }
+  #meterbox { height:26px; background:#ddd; border-radius:6px; overflow:hidden; position:relative; }
+  #meter { height:100%; width:0; background:var(--pass); transition: width .08s linear; }
+  #meter.hot { background:var(--fail); }
+  #metertxt { position:absolute; inset:0; text-align:center; font: 600 14px/26px ui-monospace, monospace; }
+  #status { margin:8px 0; font-weight:600; min-height:1.4em; }
+  pre { white-space:pre-wrap; font: 12px/1.35 ui-monospace, Menlo, monospace; background:#fafafa; border:1px solid #ddd;
+        border-radius:8px; padding:8px; margin:6px 0; }
+  .take { border-top:1px solid #eee; padding:8px 0; }
+  .take b { word-break:break-all; }
+  .take button, .row button { font-size:15px; padding:7px 12px; margin:4px 6px 0 0; border-radius:8px; border:1px solid #999; background:#fff; }
+  .ok { color:var(--pass); } .bad { color:var(--fail); } .warn { color:var(--warn); }
+  ol { padding-left: 20px; margin:4px 0; } li { margin: 3px 0; }
+</style>
+</head>
+<body>
+<h1>BB-100E mic test: stage 0</h1>
+<div class="sub">Records the iPhone mic with processing switched off and saves an uncompressed 24-bit WAV for the laptop to check.
+Nothing is uploaded: files leave the phone only when you share them.</div>
+
+<fieldset>
+  <legend>Take</legend>
+  <label>Unit <input id="unit" type="text" placeholder="21" autocomplete="off"></label>
+  <label>Colour <input id="col" type="text" placeholder="r" autocomplete="off"></label>
+  <label>Orient. <input id="ori" type="text" value="d" autocomplete="off"></label>
+  <label>Ω <input id="res" type="text" value="82" autocomplete="off"></label>
+  <label>Length <select id="secs"><option>10</option><option selected>20</option><option>30</option></select> s</label>
+  <label>Kind <select id="kind"><option value="unit" selected>unit (motor on)</option><option value="bg">background (motor off)</option></select></label>
+</fieldset>
+
+<fieldset>
+  <legend>iPhone processing (leave all OFF for normal takes)</legend>
+  <label><input id="ec" type="checkbox"> echo cancellation</label>
+  <label><input id="ns" type="checkbox"> noise suppression</label>
+  <label><input id="agc" type="checkbox"> auto gain</label>
+  <div class="sub" style="margin:4px 0 0">Tick them only for one deliberate "processed" take, so the laptop check can show what processing looks like.</div>
+</fieldset>
+
+<button id="big">START</button>
+<div id="meterbox"><div id="meter"></div><div id="metertxt">mic off</div></div>
+<div id="status"></div>
+
+<fieldset>
+  <legend>What Safari actually gave (last take)</legend>
+  <pre id="settings">Not recorded yet.</pre>
+</fieldset>
+
+<fieldset>
+  <legend>Takes (kept until you close this page)</legend>
+  <div class="row"><button id="shareall" disabled>Share all takes</button></div>
+  <div id="takes"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Test plan (phone 2 cm from the unit, same spot every time)</legend>
+  <ol>
+    <li><b>Background:</b> motor off, Kind = background, 20 s.</li>
+    <li><b>Same unit, two ways:</b> unit 21 with this page, then with your usual recording app (WAV).</li>
+    <li><b>Auto gain:</b> loud red, quiet green, loud red again: the reds must match within about 0.5 dB.</li>
+    <li><b>Repeatability:</b> refit one unit 5 times, one take each.</li>
+    <li><b>Processed (optional):</b> one take of unit 21 with all three boxes ticked.</li>
+    <li>Share all takes to the Google Drive folder, then run <code>check_phone_wavs.py</code> on the laptop.</li>
+  </ol>
+</fieldset>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const SELFTEST = new URLSearchParams(location.search).has("selftest");  // synthetic motor instead of the mic
+const SKIP_S = 0.5;  // drop the first half second (mic start-up)
+
+let state = null;      // running take
+const takes = [];      // {name, wav: Blob, json: Blob, info}
+
+function stamp() {
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function encodeWav24(chans, sr) {
+  const nch = chans.length, n = chans[0].length, bps = 3;
+  const buf = new ArrayBuffer(44 + n * nch * bps), v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + n * nch * bps, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nch, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * nch * bps, true); v.setUint16(32, nch * bps, true); v.setUint16(34, 24, true);
+  str(36, "data"); v.setUint32(40, n * nch * bps, true);
+  let o = 44;
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < nch; c++) {
+      let s = Math.max(-1, Math.min(1, chans[c][i]));
+      let q = Math.round(s * 8388607);
+      if (q < 0) q += 16777216;
+      v.setUint8(o, q & 255); v.setUint8(o + 1, (q >> 8) & 255); v.setUint8(o + 2, (q >> 16) & 255);
+      o += 3;
+    }
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+// Collect raw Float32 blocks from the source. AudioWorklet where possible, ScriptProcessor as fallback.
+async function makeCollector(ctx, src, onBlock) {
+  const workletCode = `class Rec extends AudioWorkletProcessor {
+      process(inputs) { const i = inputs[0]; if (i && i.length) this.port.postMessage(i.map(c => c.slice(0))); return true; } }
+    registerProcessor("rec", Rec);`;
+  const sink = ctx.createGain(); sink.gain.value = 0; sink.connect(ctx.destination);  // keeps the graph running, silent
+  try {
+    const url = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+    await ctx.audioWorklet.addModule(url);
+    const node = new AudioWorkletNode(ctx, "rec", { numberOfInputs: 1, numberOfOutputs: 1, channelCountMode: "explicit",
+                                                    channelCount: src.channelCount || 1 });
+    node.port.onmessage = e => onBlock(e.data);
+    src.connect(node); node.connect(sink);
+    return { kind: "AudioWorklet", stop: () => { src.disconnect(); node.disconnect(); } };
+  } catch (err) {
+    const nch = src.channelCount || 1;
+    const node = ctx.createScriptProcessor(4096, nch, nch);
+    node.onaudioprocess = e => {
+      const b = []; for (let c = 0; c < e.inputBuffer.numberOfChannels; c++) b.push(e.inputBuffer.getChannelData(c).slice(0));
+      onBlock(b);
+    };
+    src.connect(node); node.connect(sink);
+    return { kind: "ScriptProcessor (" + err.message + ")", stop: () => { src.disconnect(); node.disconnect(); } };
+  }
+}
+
+function selftestSource(ctx) {
+  // 120 Hz rich tone switched 0.375 s on / 0.375 s off, plus a little noise: looks like a motor to the analysis
+  const osc = ctx.createOscillator(); osc.type = "sawtooth"; osc.frequency.value = 120;
+  const g = ctx.createGain(); g.gain.value = 0;
+  const t0 = ctx.currentTime + 0.05;
+  for (let k = 0; k < 80; k++) { g.gain.setValueAtTime(0.05, t0 + k * 0.75); g.gain.setValueAtTime(0, t0 + k * 0.75 + 0.375); }
+  const nb = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), nd = nb.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = (Math.random() * 2 - 1) * 0.001;
+  const ns = ctx.createBufferSource(); ns.buffer = nb; ns.loop = true;
+  const mix = ctx.createGain(); osc.connect(g); g.connect(mix); ns.connect(mix);
+  osc.start(); ns.start();
+  mix.channelCount = 1;
+  return { node: mix, stop: () => { osc.stop(); ns.stop(); } };
+}
+
+async function start() {
+  const secs = +$("secs").value;
+  const want = { echoCancellation: $("ec").checked, noiseSuppression: $("ns").checked, autoGainControl: $("agc").checked };
+  const constraints = { audio: { ...want, channelCount: { ideal: 1 } }, video: false };
+  $("status").textContent = "Opening the mic…";
+  let stream = null, track = null, settings = {}, caps = {};
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  let src, stopSrc = () => {};
+  if (SELFTEST) {
+    const s = selftestSource(ctx); src = s.node; stopSrc = s.stop;
+    settings = { selftest: true };
+  } else {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    track = stream.getAudioTracks()[0];
+    settings = track.getSettings ? track.getSettings() : {};
+    caps = track.getCapabilities ? track.getCapabilities() : {};
+    src = ctx.createMediaStreamSource(stream);
+  }
+  const sr = ctx.sampleRate, skip = Math.round(SKIP_S * sr), need = Math.round(secs * sr) + skip;
+  state = { ctx, stream, chunks: [], got: 0, peak: 0, need, skip, sr, secs, want, settings, caps,
+            label: track ? track.label : "selftest", t0: performance.now(), collector: null, stopSrc };
+  state.collector = await makeCollector(ctx, src, block => {
+    if (!state) return;
+    state.chunks.push(block);
+    state.got += block[0].length;
+    let pk = 0; for (const c of block) for (let i = 0; i < c.length; i++) { const a = Math.abs(c[i]); if (a > pk) pk = a; }
+    if (state.got > skip) state.peak = Math.max(state.peak, pk);
+    state.lastPk = pk;
+    if (state.got >= need) finish(true);
+  });
+  try { state.wake = await navigator.wakeLock?.request("screen"); } catch (e) { /* not essential */ }
+  $("big").textContent = "STOP"; $("big").classList.add("stop");
+  showSettings();
+  tick();
+}
+
+function showSettings(extra = "", st = state) {
+  if (!st) return;
+  const s = st.settings, w = st.want;
+  const line = k => `${k.padEnd(17)} asked ${String(w[k]).padEnd(5)}  got ${s[k] === undefined ? "(not reported)" : s[k]}` +
+                    (s[k] !== undefined && s[k] !== w[k] ? "   <-- NOT AS ASKED" : "");
+  $("settings").textContent = [
+    `mic: ${st.label}`, `sample rate: ${st.sr} Hz   channels: ${s.channelCount ?? "?"}`,
+    line("echoCancellation"), line("noiseSuppression"), line("autoGainControl"),
+    `capabilities: ${JSON.stringify(st.caps)}`, extra].filter(Boolean).join("\n");
+}
+
+function tick() {
+  if (!state) return;
+  const db = 20 * Math.log10(Math.max(state.lastPk || 0, 1e-9));
+  const pct = Math.max(0, Math.min(100, (db + 80) / 80 * 100));
+  $("meter").style.width = pct + "%";
+  $("meter").classList.toggle("hot", db > -3);
+  $("metertxt").textContent = `peak ${db.toFixed(1)} dBFS`;
+  const t = Math.max(0, (state.got - state.skip) / state.sr);
+  $("status").textContent = `Recording… ${t.toFixed(1)} / ${state.secs} s` + (state.peak > 0.7 ? "   (loud: peak above -3 dBFS)" : "");
+  requestAnimationFrame(tick);
+}
+
+async function finish(complete) {
+  const s = state; state = null;
+  if (!s) return;
+  s.collector?.stop(); s.stopSrc();
+  s.stream?.getTracks().forEach(t => t.stop());
+  try { await s.wake?.release(); } catch (e) {}
+  await s.ctx.close();
+  $("big").textContent = "START"; $("big").classList.remove("stop");
+  $("meter").style.width = "0"; $("metertxt").textContent = "mic off";
+  if (!complete) { $("status").textContent = "Stopped: nothing saved."; return; }
+  const nch = s.chunks[0].length;
+  const chans = [];
+  for (let c = 0; c < nch; c++) {
+    const out = new Float32Array(s.got); let o = 0;
+    for (const b of s.chunks) { out.set(b[c] || b[0], o); o += b[0].length; }
+    chans.push(out.subarray(s.skip, s.need));
+  }
+  const unit = $("unit").value.trim() || "x", col = $("col").value.trim() || "x";
+  const ori = $("ori").value.trim() || "x", res = $("res").value.trim() || "x";
+  const on = Object.entries(s.want).filter(([, v]) => v).map(([k]) => ({ echoCancellation: "EC", noiseSuppression: "NS", autoGainControl: "AGC" })[k]);
+  const tag = (SELFTEST ? "selftest " : "") + (on.length ? on.join("+") + " on" : "raw");
+  const name = $("kind").value === "bg" ? `Phone web Background ${stamp()} ${tag}` : `Phone web ${unit} ${col} ${ori} ${res}o ${stamp()} ${tag}`;
+  const wav = encodeWav24(chans, s.sr);
+  const info = { file: name + ".wav", kind: $("kind").value, unit, colour: col, orientation: ori, resistor_ohm: res,
+                 seconds: chans[0].length / s.sr, sample_rate: s.sr, channels: nch, asked: s.want, got: s.settings,
+                 capabilities: s.caps, mic_label: s.label, collector: s.collector.kind, peak_dbfs: 20 * Math.log10(Math.max(s.peak, 1e-9)),
+                 skipped_start_s: SKIP_S, user_agent: navigator.userAgent, recorded: new Date().toISOString(), selftest: SELFTEST };
+  const json = new Blob([JSON.stringify(info, null, 2)], { type: "application/json" });
+  takes.push({ name, wav, json, info });
+  showSettings(`collector: ${s.collector.kind}   channels recorded: ${nch}`, s);
+  $("status").textContent = `Saved ${name}.wav (${(wav.size / 1e6).toFixed(1)} MB, peak ${info.peak_dbfs.toFixed(1)} dBFS)` +
+                            (info.peak_dbfs > -3 ? "  TOO LOUD: move the phone back a little" : "");
+  renderTakes();
+}
+
+function filesOf(t) {
+  return [new File([t.wav], t.name + ".wav", { type: "audio/wav" }), new File([t.json], t.name + ".json", { type: "application/json" })];
+}
+
+async function share(files) {
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files }); return; } catch (e) { if (e.name === "AbortError") return; }
+  }
+  for (const f of files) {  // fallback: plain downloads
+    const a = document.createElement("a"); a.href = URL.createObjectURL(f); a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+}
+
+function renderTakes() {
+  $("takes").innerHTML = "";
+  takes.slice().reverse().forEach(t => {
+    const d = document.createElement("div"); d.className = "take";
+    const g = t.info.got, bad = ["echoCancellation", "noiseSuppression", "autoGainControl"].filter(k => g[k] !== undefined && g[k] !== t.info.asked[k]);
+    d.innerHTML = `<b></b><br><span class="${bad.length ? "bad" : "ok"}"></span><br>`;
+    d.querySelector("b").textContent = t.name;
+    d.querySelector("span").textContent = `${t.info.seconds.toFixed(1)} s, ${t.info.sample_rate} Hz, ${t.info.channels} ch, peak ${t.info.peak_dbfs.toFixed(1)} dBFS` +
+      (bad.length ? `, Safari did not accept: ${bad.join(", ")}` : "");
+    const b = document.createElement("button"); b.textContent = "Share"; b.onclick = () => share(filesOf(t));
+    const p = document.createElement("button"); p.textContent = "Play";
+    p.onclick = () => { const a = new Audio(URL.createObjectURL(t.wav)); a.play(); };
+    d.append(b, p);
+    $("takes").appendChild(d);
+  });
+  $("shareall").disabled = !takes.length;
+}
+
+$("big").onclick = async () => {
+  if (state) return finish(false);
+  try { await start(); }
+  catch (e) {
+    state = null;
+    $("big").textContent = "START"; $("big").classList.remove("stop");
+    $("status").innerHTML = "";
+    $("status").textContent = `Could not start: ${e.name}: ${e.message}` +
+      (location.protocol !== "https:" && location.hostname !== "localhost" ? "  (the mic needs an https:// page)" : "");
+  }
+};
+$("shareall").onclick = () => share(takes.flatMap(filesOf));
+window.__takes = takes;  // for automated checks
+if (SELFTEST) $("status").textContent = "SELF-TEST MODE: synthetic motor, the mic is not used.";
+</script>
+</body>
+</html>
