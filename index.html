@@ -229,13 +229,16 @@ async function finish(complete) {
   $("big").textContent = "START"; $("big").classList.remove("stop");
   $("meter").style.width = "0"; $("metertxt").textContent = "mic off";
   if (!complete) { $("status").textContent = "Stopped: nothing saved."; return; }
-  const nch = s.chunks[0].length;
-  const chans = [];
-  for (let c = 0; c < nch; c++) {
+  const all = [];
+  for (let c = 0; c < s.chunks[0].length; c++) {
     const out = new Float32Array(s.got); let o = 0;
     for (const b of s.chunks) { out.set(b[c] || b[0], o); o += b[0].length; }
-    chans.push(out.subarray(s.skip, s.need));
+    all.push(out.subarray(s.skip, s.need));
   }
+  // Safari can hand over 2 channels with the 2nd pure silence: keep only channels that carry signal
+  let chans = all.filter(ch => ch.some(v => v !== 0));
+  if (!chans.length) chans = all.slice(0, 1);
+  const nch = chans.length, silentDropped = all.length - nch;
   const unit = $("unit").value.trim() || "x", col = $("col").value.trim() || "x";
   const ori = $("ori").value.trim() || "x", res = $("res").value.trim() || "x";
   const on = Object.entries(s.want).filter(([, v]) => v).map(([k]) => ({ echoCancellation: "EC", noiseSuppression: "NS", autoGainControl: "AGC" })[k]);
@@ -244,6 +247,7 @@ async function finish(complete) {
   const wav = encodeWav24(chans, s.sr);
   const info = { file: name + ".wav", kind: $("kind").value, unit, colour: col, orientation: ori, resistor_ohm: res,
                  seconds: chans[0].length / s.sr, sample_rate: s.sr, channels: nch, asked: s.want, got: s.settings,
+                 channels_from_safari: all.length, silent_channels_dropped: silentDropped,
                  capabilities: s.caps, mic_label: s.label, collector: s.collector.kind, peak_dbfs: 20 * Math.log10(Math.max(s.peak, 1e-9)),
                  skipped_start_s: SKIP_S, user_agent: navigator.userAgent, recorded: new Date().toISOString(), selftest: SELFTEST };
   const json = new Blob([JSON.stringify(info, null, 2)], { type: "application/json" });
